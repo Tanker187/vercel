@@ -2,6 +2,7 @@ import { isError } from '@vercel/error-utils';
 import type Client from './client';
 import { isAPIError, LinkRequiredError, ProjectNotFound } from './errors-ts';
 import { packageName } from './pkg-name';
+import { stripSensitiveAuthArgs } from './redact-args';
 
 /**
  * Structured payload for "action required" (e.g. scope choice, login passcode).
@@ -76,6 +77,23 @@ export interface AgentErrorPayload {
   action?: string;
   /** ACL resource the permission applies to (e.g. "project", "deployment"). Present on 403 when the API provides it. */
   resource?: string;
+  /** Team slug or username/email that was searched. Present on `project_not_found`. */
+  scope?: string;
+}
+
+/**
+ * Structured payload for successful command completion in non-interactive mode.
+ * Emitted as JSON so agents can parse the result and follow up via next[].
+ */
+export interface AgentSuccessPayload {
+  status: 'success';
+  /** Short, stable machine-readable code for what completed (e.g. 'domain_added'). */
+  reason?: string;
+  /** Human-readable message (no ANSI). */
+  message: string;
+  /** Hint for agents: follow up with one of the commands in next[]. */
+  hint?: string;
+  next?: Array<{ command: string; when?: string }>;
 }
 
 /**
@@ -86,10 +104,10 @@ export function buildCommandWithYes(
   argv: string[],
   pkgName: string = packageName
 ): string {
-  const args = argv.slice(2);
+  const args = stripSensitiveAuthArgs(argv.slice(2));
   const hasYes = args.some(a => a === '--yes' || a === '-y');
-  const out = hasYes ? [...args] : [...args, '--yes'];
-  return `${pkgName} ${out.join(' ')}`;
+  const out = hasYes ? args : [...args, '--yes'];
+  return `${pkgName} ${out.join(' ')}`.trim();
 }
 
 /** Global flags that should be preserved in suggested "next" commands (e.g. --cwd, --non-interactive). */
@@ -103,7 +121,7 @@ const GLOBAL_FLAG_NAMES = new Set([
   '--team',
   '-S',
   '-T',
-  '--token',
+  // --token/-t are intentionally excluded and stripped via stripSensitiveAuthArgs.
 ]);
 
 /** Boolean globals: the next argv token is never their value (avoids eating a subcommand like `oauth-apps`). */
@@ -113,7 +131,7 @@ const BOOLEAN_GLOBAL_FLAG_NAMES = new Set(['--yes', '-y', '--non-interactive']);
  * Returns global flag args from argv so suggested commands can include them (e.g. --cwd, --non-interactive).
  */
 export function getGlobalFlagsFromArgv(argv: string[]): string[] {
-  const args = argv.slice(2);
+  const args = stripSensitiveAuthArgs(argv.slice(2));
   const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -139,16 +157,17 @@ export function getGlobalFlagsFromArgv(argv: string[]): string[] {
  * for {@link buildCommandWithGlobalFlags} without duplicating `--cwd`, etc.).
  */
 export function omitGlobalFlagsFromArgs(args: string[]): string[] {
+  const safeArgs = stripSensitiveAuthArgs(args);
   const out: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
+  for (let i = 0; i < safeArgs.length; i++) {
+    const arg = safeArgs[i];
     const name = arg.startsWith('--') ? arg.split('=')[0] : arg;
     if (GLOBAL_FLAG_NAMES.has(name)) {
       const skipSeparateValue =
         !BOOLEAN_GLOBAL_FLAG_NAMES.has(name) &&
         !arg.includes('=') &&
-        i + 1 < args.length &&
-        !args[i + 1].startsWith('-');
+        i + 1 < safeArgs.length &&
+        !safeArgs[i + 1].startsWith('-');
       if (skipSeparateValue) {
         i++;
       }
@@ -230,14 +249,15 @@ export function buildCommandWithGlobalFlags(
 export function getPreservedArgsForEnvAdd(argv: string[]): string[] {
   const args = argv.slice(2);
   const addIdx = args.indexOf('add');
-  if (addIdx === -1 || args[addIdx - 1] !== 'env') return args;
+  if (addIdx === -1 || args[addIdx - 1] !== 'env')
+    return stripSensitiveAuthArgs(args);
   let i = addIdx + 1;
   let positionals = 0;
   while (i < args.length && positionals < 3 && !args[i].startsWith('-')) {
     positionals++;
     i++;
   }
-  return args.slice(i);
+  return stripSensitiveAuthArgs(args.slice(i));
 }
 
 /**
@@ -279,10 +299,11 @@ export function buildEnvAddCommandWithPreservedArgs(
 export function getPreservedArgsForEnvPull(argv: string[]): string[] {
   const args = argv.slice(2);
   const pullIdx = args.indexOf('pull');
-  if (pullIdx === -1 || args[pullIdx - 1] !== 'env') return args;
+  if (pullIdx === -1 || args[pullIdx - 1] !== 'env')
+    return stripSensitiveAuthArgs(args);
   let i = pullIdx + 1;
   if (i < args.length && !args[i].startsWith('-')) i++;
-  return args.slice(i);
+  return stripSensitiveAuthArgs(args.slice(i));
 }
 
 /**
@@ -291,14 +312,15 @@ export function getPreservedArgsForEnvPull(argv: string[]): string[] {
 export function getPreservedArgsForEnvRm(argv: string[]): string[] {
   const args = argv.slice(2);
   const rmIdx = args.indexOf('rm');
-  if (rmIdx === -1 || args[rmIdx - 1] !== 'env') return args;
+  if (rmIdx === -1 || args[rmIdx - 1] !== 'env')
+    return stripSensitiveAuthArgs(args);
   let i = rmIdx + 1;
   let positionals = 0;
   while (i < args.length && positionals < 3 && !args[i].startsWith('-')) {
     positionals++;
     i++;
   }
-  return args.slice(i);
+  return stripSensitiveAuthArgs(args.slice(i));
 }
 
 /**
@@ -324,14 +346,15 @@ export function buildEnvRmCommandWithPreservedArgs(
 export function getPreservedArgsForEnvUpdate(argv: string[]): string[] {
   const args = argv.slice(2);
   const updateIdx = args.indexOf('update');
-  if (updateIdx === -1 || args[updateIdx - 1] !== 'env') return args;
+  if (updateIdx === -1 || args[updateIdx - 1] !== 'env')
+    return stripSensitiveAuthArgs(args);
   let i = updateIdx + 1;
   let positionals = 0;
   while (i < args.length && positionals < 3 && !args[i].startsWith('-')) {
     positionals++;
     i++;
   }
-  return args.slice(i);
+  return stripSensitiveAuthArgs(args.slice(i));
 }
 
 /**
@@ -372,7 +395,7 @@ export function buildCommandWithScope(
   scopeSlug: string,
   pkgName: string = packageName
 ): string {
-  const args = argv.slice(2);
+  const args = stripSensitiveAuthArgs(argv.slice(2));
   const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
     // Handle space-separated: --scope VALUE, --team VALUE, -S VALUE, -T VALUE
@@ -490,6 +513,26 @@ export function outputAgentError(
   process.exit(exitCode);
 }
 
+/**
+ * Writes a single JSON success payload to stdout and exits when non-interactive
+ * (`client.nonInteractive` or `--non-interactive` on argv). In interactive mode,
+ * does nothing (caller should print normal human output).
+ */
+export function outputAgentSuccess(
+  client: Client,
+  payload: AgentSuccessPayload,
+  exitCode: number = 0
+): void {
+  if (!shouldEmitNonInteractiveCommandError(client)) {
+    return;
+  }
+  if (!payload.hint && payload.next?.length) {
+    payload.hint = 'Follow up with one of the commands in next[].';
+  }
+  client.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  process.exit(exitCode);
+}
+
 /** Suggested follow-ups for `edge-config` failures (only callers of exitWithNonInteractiveError). */
 function buildNextStepsForEdgeConfig(
   client: Client
@@ -521,12 +564,54 @@ export type ExitWithNonInteractiveErrorVariant =
   | 'speed-insights'
   | 'web-analytics'
   | 'checks'
-  | 'edge-config';
+  | 'edge-config'
+  | 'list';
 
 type ProjectExitWithNonInteractiveVariant = Exclude<
   ExitWithNonInteractiveErrorVariant,
-  'edge-config'
+  'edge-config' | 'list'
 >;
+
+const LIST_ERROR_HINT =
+  'Project names are team-scoped. Use --scope when the project belongs to another team, or `list --all` to list deployments across all projects.';
+
+/**
+ * Suggested follow-ups for `vercel list` failures (only caller of
+ * exitWithNonInteractiveError). `project ls --filter` beats bare `project ls`
+ * here: both return a single page of 20, so on large teams only a name search
+ * reliably surfaces the intended project. When the attempted project name is
+ * known, the filter suggestion is emitted fully runnable.
+ */
+function buildNextStepsForList(
+  client: Client,
+  projectName?: string
+): NonNullable<AgentErrorPayload['next']> {
+  return [
+    projectName
+      ? {
+          command: buildCommandWithGlobalFlags(
+            client.argv,
+            `project ls --filter ${projectName}`
+          ),
+          when: 'Search projects matching the attempted name to find the right one',
+        }
+      : {
+          command: buildCommandWithGlobalFlags(
+            client.argv,
+            'project ls --filter <name>'
+          ),
+          when: 'Search projects by name substring to find the right one (replace <name>)',
+        },
+    {
+      command: buildCommandWithGlobalFlags(client.argv, 'list --all'),
+      when: 'List deployments across all projects in the current scope',
+    },
+    {
+      command: buildCommandWithGlobalFlags(client.argv, 'link'),
+      when: 'Re-link this directory to the correct Vercel project',
+    },
+  ];
+}
 
 /** Suggested follow-ups for project subcommands that use `exitWithNonInteractiveError`. */
 function buildNextStepsForProjectSubcommands(
@@ -597,6 +682,12 @@ function resolveNonInteractiveDefaults(
       hint: EDGE_CONFIG_NON_INTERACTIVE_HINT,
     };
   }
+  if (variant === 'list') {
+    return {
+      next: buildNextStepsForList(client),
+      hint: LIST_ERROR_HINT,
+    };
+  }
   return {
     next: buildNextStepsForProjectSubcommands(client, variant),
     hint: PROJECT_SUBCOMMAND_ERROR_HINT,
@@ -655,7 +746,11 @@ export function exitWithNonInteractiveError(
   client: Client,
   err: unknown,
   exitCode: number = 1,
-  options: { variant: ExitWithNonInteractiveErrorVariant } = {
+  options: {
+    variant: ExitWithNonInteractiveErrorVariant;
+    /** Attempted project name; makes `list` next[] suggestions fully runnable. */
+    projectName?: string;
+  } = {
     variant: 'members',
   }
 ): void {
@@ -698,6 +793,9 @@ export function exitWithNonInteractiveError(
         status: 'error',
         reason: 'project_not_found',
         message: err instanceof Error ? err.message : String(err),
+        ...(variant === 'list' && options.projectName
+          ? { next: buildNextStepsForList(client, options.projectName) }
+          : {}),
       },
       exitCode,
       variant

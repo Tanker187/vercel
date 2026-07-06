@@ -5,6 +5,7 @@ describe('index', () => {
     expect(commands).toEqual(
       new Map([
         ['agent', 'agent'],
+        ['agent-runs', 'agent-runs'],
         ['ai-gateway', 'ai-gateway'],
         ['alerts', 'alerts'],
         ['alias', 'alias'],
@@ -18,6 +19,7 @@ describe('index', () => {
         ['cache', 'cache'],
         ['cert', 'certs'],
         ['certs', 'certs'],
+        ['connect', 'connect'],
         ['contract', 'contract'],
         ['cron', 'crons'],
         ['crons', 'crons'],
@@ -80,10 +82,12 @@ describe('index', () => {
         ['team', 'teams'],
         ['teams', 'teams'],
         ['telemetry', 'telemetry'],
+        ['traces', 'traces'],
         ['upgrade', 'upgrade'],
         ['webhook', 'webhooks'],
         ['webhooks', 'webhooks'],
         ['usage', 'usage'],
+        ['vcr', 'vcr'],
         ['whoami', 'whoami'],
       ])
     );

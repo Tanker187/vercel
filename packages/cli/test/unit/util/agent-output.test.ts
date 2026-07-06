@@ -231,6 +231,21 @@ describe('buildCommandWithYes', () => {
     const argv = ['/node', '/vc.js', 'deploy', '-y'];
     expect(buildCommandWithYes(argv)).toBe('vercel deploy -y');
   });
+
+  it('removes --token from suggested command', () => {
+    const argv = ['/node', '/vc.js', 'deploy', '--token', 'secret-token'];
+    expect(buildCommandWithYes(argv)).toBe('vercel deploy --yes');
+  });
+
+  it('removes bare --token value even when it starts with a dash', () => {
+    const argv = ['/node', '/vc.js', 'deploy', '--token', '-secret-token'];
+    expect(buildCommandWithYes(argv)).toBe('vercel deploy --yes');
+  });
+
+  it('removes --token=<value> from suggested command', () => {
+    const argv = ['/node', '/vc.js', 'deploy', '--token=secret-token'];
+    expect(buildCommandWithYes(argv)).toBe('vercel deploy --yes');
+  });
 });
 
 describe('buildCommandWithScope', () => {
@@ -280,6 +295,27 @@ describe('buildCommandWithScope', () => {
     const argv = ['/node', '/vc.js', 'deploy', '-T', 'old-team'];
     expect(buildCommandWithScope(argv, 'new-team')).toBe(
       'vercel deploy --scope new-team'
+    );
+  });
+
+  it('strips token flags before adding scope', () => {
+    const argv = [
+      '/node',
+      '/vc.js',
+      'deploy',
+      '--token',
+      'secret-token',
+      '--yes',
+    ];
+    expect(buildCommandWithScope(argv, 'new-team')).toBe(
+      'vercel deploy --yes --scope new-team'
+    );
+  });
+
+  it('strips shorthand token value when it starts with a dash', () => {
+    const argv = ['/node', '/vc.js', 'deploy', '-t', '-secret-token', '--yes'];
+    expect(buildCommandWithScope(argv, 'new-team')).toBe(
+      'vercel deploy --yes --scope new-team'
     );
   });
 });
@@ -458,19 +494,19 @@ describe('buildCommandWithGlobalFlags', () => {
     expect(
       buildCommandWithGlobalFlags(
         argv,
-        'integration-resource remove r1 --disconnect-all --yes',
+        'integration resource remove r1 --disconnect-all --yes',
         'vercel',
         { prependGlobalFlags: true, excludeFlags: ['--yes', '-y'] }
       )
     ).toBe(
-      'vercel --cwd /tmp/p --non-interactive integration-resource remove r1 --disconnect-all --yes'
+      'vercel --cwd /tmp/p --non-interactive integration resource remove r1 --disconnect-all --yes'
     );
   });
 });
 
 describe('exitWithNonInteractiveError', () => {
   it('emits JSON when argv includes --non-interactive even if client.nonInteractive is false', async () => {
-    const { Response } = await import('node-fetch');
+    const { Response } = await import('../../../src/util/fetch');
     const res = new Response(
       JSON.stringify({
         error: { code: 'not_found', message: 'Project not found.' },
@@ -542,7 +578,7 @@ describe('exitWithNonInteractiveError', () => {
   });
 
   it('includes action and resource from a 403 APIError', async () => {
-    const { Response } = await import('node-fetch');
+    const { Response } = await import('../../../src/util/fetch');
     const res = new Response(
       JSON.stringify({
         error: {
@@ -592,7 +628,7 @@ describe('exitWithNonInteractiveError', () => {
   });
 
   it('omits action and resource from a 404 APIError', async () => {
-    const { Response } = await import('node-fetch');
+    const { Response } = await import('../../../src/util/fetch');
     const res = new Response(
       JSON.stringify({
         error: { code: 'not_found', message: 'Not found.' },
@@ -658,6 +694,20 @@ describe('getGlobalFlagsFromArgv', () => {
         '--name',
         'display-name',
         '--cwd=/tmp/proj',
+        '--non-interactive',
+      ])
+    ).toEqual(['--cwd=/tmp/proj', '--non-interactive']);
+  });
+
+  it('never includes token flags from argv', () => {
+    expect(
+      getGlobalFlagsFromArgv([
+        'node',
+        'vc.js',
+        'deploy',
+        '--cwd=/tmp/proj',
+        '--token',
+        'secret-token',
         '--non-interactive',
       ])
     ).toEqual(['--cwd=/tmp/proj', '--non-interactive']);

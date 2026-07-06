@@ -1,14 +1,13 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { access } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import chalk from 'chalk';
 import { KNOWN_AGENTS } from '@vercel/detect-agent';
+import { z } from 'zod';
 import type Client from '../client';
 import output from '../../output-manager';
-import getGlobalPathConfig from '../config/global-path';
-import { AGENT_ACTION } from '../agent-output-constants';
 
 const PREFS_FILE = 'agent-preferences.json';
 const CLAUDE_LEGACY_PLUGIN_ID = 'vercel-plugin@vercel';
@@ -27,14 +26,36 @@ export function getPluginTargetForAgent(
   if (!agentName) {
     return undefined;
   }
+
+  if (
+    agentName === KNOWN_AGENTS.CLAUDE ||
+    agentName.startsWith('claude-code') ||
+    agentName === KNOWN_AGENTS.COWORK
+  ) {
+    return 'claude-code';
+  }
+
   return AGENT_TO_TARGET[agentName];
 }
 
-interface AgentPreferences {
-  pluginDeclined?: boolean;
-  lastPromptedAt?: string;
-  pluginDismissed?: boolean;
-}
+const promptedAtSchema = z.codec(
+  z.union([z.iso.date(), z.iso.datetime()]),
+  z.date(),
+  {
+    decode: value => new Date(value),
+    encode: value => value.toISOString(),
+  }
+);
+
+const agentPreferencesSchema = z.object({
+  pluginDeclined: z.boolean().optional(),
+  pluginAutoUpdate: z.boolean().optional(),
+  lastPromptedAt: promptedAtSchema.optional(),
+  lastPluginAutoUpdateAttemptedAt: promptedAtSchema.optional(),
+  lastPluginAutoUpdateAttemptedKey: z.string().optional(),
+});
+
+type AgentPreferences = z.output<typeof agentPreferencesSchema>;
 
 interface ClaudeListedPlugin {
   id: string;
@@ -42,9 +63,15 @@ interface ClaudeListedPlugin {
   scope?: string;
   enabled?: boolean;
   installPath?: string;
+  stale?: boolean;
   installedAt?: string;
   lastUpdated?: string;
   mcpServers?: Record<string, unknown>;
+}
+
+interface ClaudeInstalledPluginsRegistry {
+  plugins?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 export type ClaudePluginInstallState =
@@ -76,40 +103,48 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
-async function readPrefs(): Promise<AgentPreferences> {
-  try {
-    const raw = await readFile(
-      join(getGlobalPathConfig(), PREFS_FILE),
-      'utf-8'
-    );
-    return JSON.parse(raw);
-  } catch {
-    return {};
-  }
+async function readPrefs(client: Client): Promise<AgentPreferences> {
+  return (
+    (await client.maybeReadConfig(PREFS_FILE, agentPreferencesSchema)) ?? {}
+  );
 }
 
-async function writePrefs(prefs: AgentPreferences): Promise<void> {
+async function writePrefs(
+  client: Client,
+  prefs: AgentPreferences
+): Promise<void> {
   try {
-    const normalizedPrefs: AgentPreferences = {};
-
-    if (prefs.pluginDeclined) {
-      normalizedPrefs.pluginDeclined = true;
-    }
-    if (prefs.lastPromptedAt) {
-      normalizedPrefs.lastPromptedAt = prefs.lastPromptedAt;
-    }
-
-    await writeFile(
-      join(getGlobalPathConfig(), PREFS_FILE),
-      JSON.stringify(normalizedPrefs, null, 2),
-      'utf-8'
-    );
+    await client.writeConfig(PREFS_FILE, agentPreferencesSchema, prefs);
   } catch {
     // ignore
   }
 }
 
-async function getPluginTargets(agentName?: string): Promise<string[]> {
+function encodeClaudeProjectDir(projectPath: string): string {
+  return projectPath.replace(/[^A-Za-z0-9]/g, '-');
+}
+
+export async function projectHasUsedClaudeCode(cwd: string): Promise<boolean> {
+  const home = homedir();
+  const projectsDir = join(home, '.claude', 'projects');
+  let dir = resolve(cwd);
+  while (dir !== home) {
+    if (await fileExists(join(projectsDir, encodeClaudeProjectDir(dir)))) {
+      return true;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) {
+      break;
+    }
+    dir = parent;
+  }
+  return false;
+}
+
+async function getPluginTargets(
+  agentName?: string,
+  cwd?: string
+): Promise<string[]> {
   const targetForAgent = getPluginTargetForAgent(agentName);
   if (targetForAgent) {
     return [targetForAgent];
@@ -117,12 +152,10 @@ async function getPluginTargets(agentName?: string): Promise<string[]> {
   if (agentName) {
     return [];
   }
-  const home = homedir();
-  const targets: string[] = [];
-  if (await fileExists(join(home, '.claude'))) {
-    targets.push('claude-code');
+  if (cwd && (await projectHasUsedClaudeCode(cwd))) {
+    return ['claude-code'];
   }
-  return targets;
+  return [];
 }
 
 async function readClaudeInstalledPluginsFromRegistry(): Promise<
@@ -130,7 +163,7 @@ async function readClaudeInstalledPluginsFromRegistry(): Promise<
 > {
   try {
     const raw = await readFile(
-      join(homedir(), '.claude', 'plugins', 'installed_plugins.json'),
+      getClaudeInstalledPluginsRegistryPath(),
       'utf-8'
     );
     const data = JSON.parse(raw);
@@ -155,6 +188,48 @@ async function readClaudeInstalledPluginsFromRegistry(): Promise<
   }
 }
 
+function getClaudeInstalledPluginsRegistryPath(): string {
+  return join(homedir(), '.claude', 'plugins', 'installed_plugins.json');
+}
+
+async function markStaleClaudePluginInstalls(
+  plugins: ClaudeListedPlugin[]
+): Promise<ClaudeListedPlugin[]> {
+  return Promise.all(
+    plugins.map(async plugin => {
+      if (plugin.installPath && !(await fileExists(plugin.installPath))) {
+        return { ...plugin, stale: true };
+      }
+      return plugin;
+    })
+  );
+}
+
+async function removeClaudePluginFromRegistry(
+  pluginId: string
+): Promise<boolean> {
+  try {
+    const registryPath = getClaudeInstalledPluginsRegistryPath();
+    const raw = await readFile(registryPath, 'utf-8');
+    const data = JSON.parse(raw) as ClaudeInstalledPluginsRegistry;
+
+    if (!data.plugins || !(pluginId in data.plugins)) {
+      return false;
+    }
+
+    delete data.plugins[pluginId];
+    await writeFile(
+      registryPath,
+      `${JSON.stringify(data, null, 2)}\n`,
+      'utf-8'
+    );
+    return true;
+  } catch (err) {
+    output.debug(`Failed to remove Claude plugin registry entry: ${err}`);
+    return false;
+  }
+}
+
 async function isPluginInstalledForTarget(target: string): Promise<boolean> {
   if (target === 'claude-code') {
     const status = await getClaudePluginStatus();
@@ -170,17 +245,46 @@ async function confirm(client: Client, message: string): Promise<boolean> {
   return client.input.confirm(message, true);
 }
 
-function getTodayKey(): string {
-  return new Date().toISOString().slice(0, 10);
+function isSameDay(left: Date, right: Date): boolean {
+  return (
+    left.getFullYear() === right.getFullYear() &&
+    left.getMonth() === right.getMonth() &&
+    left.getDate() === right.getDate()
+  );
 }
 
 function wasPromptedToday(prefs: AgentPreferences): boolean {
-  return prefs.lastPromptedAt === getTodayKey();
+  return prefs.lastPromptedAt
+    ? isSameDay(prefs.lastPromptedAt, new Date())
+    : false;
 }
 
-async function markPromptedToday(prefs: AgentPreferences): Promise<void> {
-  prefs.lastPromptedAt = getTodayKey();
-  await writePrefs(prefs);
+function wasPluginAutoUpdateAttemptedToday(
+  prefs: AgentPreferences,
+  attemptKey: string
+): boolean {
+  return (
+    prefs.lastPluginAutoUpdateAttemptedKey === attemptKey &&
+    !!prefs.lastPluginAutoUpdateAttemptedAt &&
+    isSameDay(prefs.lastPluginAutoUpdateAttemptedAt, new Date())
+  );
+}
+
+async function markPromptedToday(
+  client: Client,
+  prefs: AgentPreferences
+): Promise<void> {
+  prefs.lastPromptedAt = new Date();
+  await writePrefs(client, prefs);
+}
+
+function markPluginAutoUpdateAttempted(
+  prefs: AgentPreferences,
+  attemptKey?: string
+): void {
+  if (!attemptKey) return;
+  prefs.lastPluginAutoUpdateAttemptedAt = new Date();
+  prefs.lastPluginAutoUpdateAttemptedKey = attemptKey;
 }
 
 async function runCommand(
@@ -213,7 +317,7 @@ async function getClaudeInstalledPlugins(): Promise<ClaudeListedPlugin[]> {
     try {
       const parsed = JSON.parse(result.stdout);
       if (Array.isArray(parsed)) {
-        return parsed as ClaudeListedPlugin[];
+        return markStaleClaudePluginInstalls(parsed as ClaudeListedPlugin[]);
       }
     } catch (err) {
       output.debug(`Failed to parse Claude plugin list JSON: ${err}`);
@@ -224,7 +328,9 @@ async function getClaudeInstalledPlugins(): Promise<ClaudeListedPlugin[]> {
     );
   }
 
-  return readClaudeInstalledPluginsFromRegistry();
+  return markStaleClaudePluginInstalls(
+    await readClaudeInstalledPluginsFromRegistry()
+  );
 }
 
 async function fetchLatestVercelPluginVersion(): Promise<string | undefined> {
@@ -337,40 +443,57 @@ function hasClaudeMigrationActions(plan: ClaudePluginMigrationPlan): boolean {
   );
 }
 
+function getClaudeAutoUpdateAttemptKey(
+  status: ClaudePluginStatus,
+  plan: ClaudePluginMigrationPlan
+): string {
+  return [
+    status.state,
+    status.legacy?.version ?? 'none',
+    status.official?.version ?? 'none',
+    status.latestVersion ?? 'unknown',
+    plan.installOfficial ? 'install' : '',
+    plan.updateOfficial ? 'update' : '',
+    plan.removeLegacy ? 'remove-legacy' : '',
+    plan.removeLegacyMarketplace ? 'remove-marketplace' : '',
+  ].join(':');
+}
+
 export function buildClaudePromptCopy(
   status: ClaudePluginStatus,
   plan: ClaudePluginMigrationPlan
 ): { message: string; confirm: string } {
   if (plan.installOfficial && status.state === 'none') {
     return {
-      message: '',
-      confirm:
-        'Working with Vercel is easier with the Vercel Plugin for Claude Code. Would you like to install it?',
+      message: 'Vercel Plugin for Claude Code is not installed.',
+      confirm: 'Would you like to install it now?',
     };
   }
 
   if (plan.installOfficial && status.state === 'legacy-only') {
     return {
-      message: '',
-      confirm:
-        'Working with Vercel is easier with the latest Vercel Plugin for Claude Code. Would you like to update it?',
+      message:
+        'Update available for Vercel Plugin for Claude Code (legacy -> official).',
+      confirm: 'Would you like to update now?',
     };
   }
 
   if (status.state === 'both' && plan.removeLegacy) {
     return {
-      message: '',
-      confirm:
-        'Working with Vercel is easier with the latest Vercel Plugin for Claude Code. Would you like to update it?',
+      message:
+        'Vercel Plugin for Claude Code has a legacy install to clean up.',
+      confirm: 'Would you like to update now?',
     };
   }
 
   if (plan.updateOfficial) {
-    const fromVersion = status.official?.version ?? 'your current version';
-    const toVersion = status.latestVersion ?? 'the latest version';
+    const fromVersion = status.official?.version;
+    const toVersion = status.latestVersion;
+    const versionRange =
+      fromVersion && toVersion ? ` (v${fromVersion} -> v${toVersion})` : '';
     return {
-      message: '',
-      confirm: `Working with Vercel is easier with the latest Vercel Plugin for Claude Code. Would you like to update from ${fromVersion} to ${toVersion}?`,
+      message: `Update available for Vercel Plugin for Claude Code${versionRange}.`,
+      confirm: 'Would you like to update now?',
     };
   }
 
@@ -379,81 +502,6 @@ export function buildClaudePromptCopy(
       'The Vercel plugin needs attention in Claude Code before your agent harness is fully up to date.',
     confirm: 'Apply the Vercel plugin changes for Claude Code?',
   };
-}
-
-export function buildClaudeActionRequiredMessage(
-  status: ClaudePluginStatus,
-  plan: ClaudePluginMigrationPlan
-): string {
-  if (status.state === 'legacy-only') {
-    return `Working with Vercel is easier with the latest Vercel Plugin for Claude Code. It will run:\n1. claude plugins install ${CLAUDE_OFFICIAL_PLUGIN_ID}\n2. claude plugins uninstall ${CLAUDE_LEGACY_PLUGIN_ID}\nWould you like me to update it?`;
-  }
-
-  if (status.state === 'both' || plan.removeLegacy) {
-    return `Working with Vercel is easier with the latest Vercel Plugin for Claude Code. It will run:\n1. claude plugins uninstall ${CLAUDE_LEGACY_PLUGIN_ID}\nWould you like me to update it?`;
-  }
-
-  if (plan.updateOfficial) {
-    return `Working with Vercel is easier with the latest Vercel Plugin for Claude Code. It will run:\n1. claude plugins update ${CLAUDE_OFFICIAL_PLUGIN_ID}\nWould you like me to update it?`;
-  }
-
-  return `Working with Vercel is easier with the Vercel Plugin for Claude Code. It will run:\n1. claude plugins install ${CLAUDE_OFFICIAL_PLUGIN_ID}\nWould you like me to install it?`;
-}
-
-function buildClaudeActionRequiredLabel(
-  status: ClaudePluginStatus,
-  plan: ClaudePluginMigrationPlan
-): string {
-  if (
-    status.state === 'legacy-only' ||
-    status.state === 'both' ||
-    plan.removeLegacy ||
-    plan.updateOfficial
-  ) {
-    return 'Update it';
-  }
-
-  return 'Install it';
-}
-
-function getClaudeActionRequiredCommand(
-  status: ClaudePluginStatus,
-  plan: ClaudePluginMigrationPlan
-): string {
-  if (plan.installOfficial && status.state === 'none') {
-    return `claude plugins install ${CLAUDE_OFFICIAL_PLUGIN_ID}`;
-  }
-
-  if (status.state === 'both' && plan.removeLegacy) {
-    return `claude plugins uninstall ${CLAUDE_LEGACY_PLUGIN_ID}`;
-  }
-
-  if (plan.updateOfficial && status.state === 'official-only') {
-    return `claude plugins update ${CLAUDE_OFFICIAL_PLUGIN_ID}`;
-  }
-
-  return `claude plugins install ${CLAUDE_OFFICIAL_PLUGIN_ID}`;
-}
-
-function getClaudeActionRequiredNextSteps(
-  status: ClaudePluginStatus,
-  plan: ClaudePluginMigrationPlan
-): Array<{ command: string; when?: string }> {
-  const next: Array<{ command: string; when?: string }> = [
-    {
-      command: getClaudeActionRequiredCommand(status, plan),
-      when: buildClaudeActionRequiredLabel(status, plan),
-    },
-  ];
-
-  if (status.state === 'legacy-only' && plan.removeLegacy) {
-    next.push({
-      command: `claude plugins uninstall ${CLAUDE_LEGACY_PLUGIN_ID}`,
-      when: 'Remove the old plugin after the update',
-    });
-  }
-
-  return next;
 }
 
 async function runClaudeCommand(
@@ -481,9 +529,54 @@ async function runClaudeCommand(
   return false;
 }
 
+async function removeStaleLegacyClaudePlugin(
+  removeMarketplace: boolean
+): Promise<boolean> {
+  output.spinner('Removing the stale legacy Vercel Claude plugin...');
+  const removedRegistryEntry = await removeClaudePluginFromRegistry(
+    CLAUDE_LEGACY_PLUGIN_ID
+  );
+  output.stopSpinner();
+
+  if (!removedRegistryEntry) {
+    output.warn(
+      'Could not remove the stale legacy Vercel Claude plugin registry entry.'
+    );
+    return false;
+  }
+
+  output.success('Removed the stale legacy Vercel Claude plugin');
+
+  if (removeMarketplace) {
+    const removedMarketplace = await runClaudeCommand(
+      'Removing the legacy Vercel marketplace...',
+      'Removed the legacy Vercel marketplace',
+      'Removed the stale legacy Vercel plugin, but could not remove the legacy marketplace.',
+      ['plugins', 'marketplace', 'remove', 'vercel'],
+      { quietSuccess: true }
+    );
+    if (!removedMarketplace) {
+      output.log('Cleanup command: claude plugins marketplace remove vercel');
+    }
+  }
+
+  return true;
+}
+
 async function runClaudeMigration(
   plan: ClaudePluginMigrationPlan
 ): Promise<void> {
+  let removedStaleLegacy = false;
+
+  if (plan.removeLegacy) {
+    const statusBeforeInstall = await getClaudePluginStatus();
+    if (statusBeforeInstall.legacy?.stale) {
+      removedStaleLegacy = await removeStaleLegacyClaudePlugin(
+        plan.removeLegacyMarketplace
+      );
+    }
+  }
+
   if (plan.installOfficial) {
     const installed = await runClaudeCommand(
       'Installing the official Vercel Claude plugin...',
@@ -527,7 +620,7 @@ async function runClaudeMigration(
     }
   }
 
-  if (plan.removeLegacyMarketplace) {
+  if (plan.removeLegacyMarketplace && !removedStaleLegacy) {
     const finalStatus = await getClaudePluginStatus();
     if (!finalStatus.legacy) {
       const removedMarketplace = await runClaudeCommand(
@@ -570,11 +663,11 @@ export async function autoInstallVercelPlugin(
   options?: { autoConfirm?: boolean; mode?: 'prompt' | 'apply' }
 ): Promise<void> {
   try {
-    const prefs = await readPrefs();
+    const prefs = await readPrefs(client);
     const applyMode = options?.mode === 'apply';
 
-    if (!prefs.pluginDeclined || applyMode) {
-      const targets = await getPluginTargets(client.agentName);
+    if (!prefs.pluginDeclined || prefs.pluginAutoUpdate || applyMode) {
+      const targets = await getPluginTargets(client.agentName, client.cwd);
       const uninstalledTargets: string[] = [];
       const claudeStatus = targets.includes('claude-code')
         ? await getClaudePluginStatus()
@@ -582,6 +675,10 @@ export async function autoInstallVercelPlugin(
       const claudePlan = claudeStatus
         ? buildClaudePluginMigrationPlan(claudeStatus)
         : undefined;
+      const claudeAutoUpdateAttemptKey =
+        claudeStatus && claudePlan
+          ? getClaudeAutoUpdateAttemptKey(claudeStatus, claudePlan)
+          : undefined;
 
       for (const target of targets) {
         if (target === 'claude-code') {
@@ -597,13 +694,29 @@ export async function autoInstallVercelPlugin(
       }
 
       if (uninstalledTargets.length > 0) {
+        if (prefs.pluginAutoUpdate) {
+          if (
+            claudeAutoUpdateAttemptKey &&
+            wasPluginAutoUpdateAttemptedToday(prefs, claudeAutoUpdateAttemptKey)
+          ) {
+            return;
+          }
+
+          prefs.pluginDeclined = false;
+          markPluginAutoUpdateAttempted(prefs, claudeAutoUpdateAttemptKey);
+          await writePrefs(client, prefs);
+          await applyPluginActions(uninstalledTargets, claudePlan);
+          return;
+        }
+
         if (!applyMode && wasPromptedToday(prefs)) {
           return;
         }
 
         if (applyMode) {
           prefs.pluginDeclined = false;
-          await writePrefs(prefs);
+          prefs.pluginAutoUpdate = true;
+          await writePrefs(client, prefs);
           await applyPluginActions(uninstalledTargets, claudePlan);
           return;
         }
@@ -620,56 +733,21 @@ export async function autoInstallVercelPlugin(
           confirmMessage = claudePrompt.confirm;
         }
 
-        // Agents in non-TTY: output structured JSON so agent prompts the user
-        if (client.isAgent && !client.stdin.isTTY) {
-          const actionRequiredMessage =
-            uninstalledTargets.includes('claude-code') &&
-            claudeStatus &&
-            claudePlan
-              ? buildClaudeActionRequiredMessage(claudeStatus, claudePlan)
-              : promptMessages.join(' ');
-          const next =
-            uninstalledTargets.includes('claude-code') &&
-            claudeStatus &&
-            claudePlan
-              ? getClaudeActionRequiredNextSteps(claudeStatus, claudePlan)
-              : [
-                  {
-                    command: `claude plugins install ${CLAUDE_OFFICIAL_PLUGIN_ID}`,
-                    when: 'Install it',
-                  },
-                ];
-          client.stdout.write(
-            `${JSON.stringify(
-              {
-                status: 'action_required',
-                reason: 'plugin_install',
-                action: AGENT_ACTION.CONFIRMATION_REQUIRED,
-                message: actionRequiredMessage,
-                userActionRequired: true,
-                next,
-              },
-              null,
-              2
-            )}\n`
-          );
-          await markPromptedToday(prefs);
-          return;
-        }
-
         const promptMessage = promptMessages.join(' ').trim();
         if (promptMessage) {
           output.log(promptMessage);
         }
         const accepted = await confirm(client, confirmMessage);
-        await markPromptedToday(prefs);
+        await markPromptedToday(client, prefs);
         if (accepted) {
           prefs.pluginDeclined = false;
-          await writePrefs(prefs);
+          prefs.pluginAutoUpdate = true;
+          await writePrefs(client, prefs);
           await applyPluginActions(uninstalledTargets, claudePlan);
         } else {
           prefs.pluginDeclined = true;
-          await writePrefs(prefs);
+          prefs.pluginAutoUpdate = false;
+          await writePrefs(client, prefs);
         }
       }
     }
@@ -678,12 +756,12 @@ export async function autoInstallVercelPlugin(
   }
 }
 
-export async function showPluginTipIfNeeded(): Promise<void> {
+export async function showPluginTipIfNeeded(client: Client): Promise<void> {
   try {
-    const prefs = await readPrefs();
+    const prefs = await readPrefs(client);
     if (prefs.pluginDeclined) return;
 
-    const targets = await getPluginTargets();
+    const targets = await getPluginTargets(client.agentName, client.cwd);
     for (const target of targets) {
       if (!(await isPluginInstalledForTarget(target))) {
         output.log(

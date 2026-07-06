@@ -19,6 +19,13 @@ export class RootTelemetryClient extends TelemetryClient {
     });
   }
 
+  trackCliCommandAgentRuns(actual: string) {
+    this.trackCliCommand({
+      command: 'agent-runs',
+      value: actual,
+    });
+  }
+
   trackCliCommandAiGateway(actual: string) {
     this.trackCliCommand({
       command: 'ai-gateway',
@@ -418,6 +425,13 @@ export class RootTelemetryClient extends TelemetryClient {
     });
   }
 
+  trackCliCommandTraces(actual: string) {
+    this.trackCliCommand({
+      command: 'traces',
+      value: actual,
+    });
+  }
+
   trackCliCommandWhoami(actual: string) {
     this.trackCliCommand({
       command: 'whoami',
@@ -442,6 +456,13 @@ export class RootTelemetryClient extends TelemetryClient {
   trackCliCommandUsage(actual: string) {
     this.trackCliCommand({
       command: 'usage',
+      value: actual,
+    });
+  }
+
+  trackCliCommandVcr(actual: string) {
+    this.trackCliCommand({
+      command: 'vcr',
       value: actual,
     });
   }
@@ -484,6 +505,14 @@ export class RootTelemetryClient extends TelemetryClient {
 
   trackDeviceId(deviceId: string | undefined) {
     super.trackDeviceId(deviceId);
+  }
+
+  trackVercelPluginActiveSession() {
+    super.trackVercelPluginActiveSession();
+  }
+
+  trackVercelPluginVersion(version: string | undefined) {
+    super.trackVercelPluginVersion(version);
   }
 
   trackErrorStatus(status: number | string | undefined) {

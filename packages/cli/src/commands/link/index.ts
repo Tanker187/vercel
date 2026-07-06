@@ -1,10 +1,10 @@
 import type Client from '../../util/client';
+import chalk from 'chalk';
 import { parseArguments } from '../../util/get-args';
 import getSubcommand from '../../util/get-subcommand';
 import cmd from '../../util/output/cmd';
 import { ensureLink } from '../../util/link/ensure-link';
 import { addRepoLink, ensureRepoLink } from '../../util/link/repo';
-import getTeams from '../../util/teams/get-teams';
 import { type Command, help } from '../help';
 import { addSubcommand, linkCommand } from './command';
 import { getFlagsSpecification } from '../../util/get-flags-specification';
@@ -12,11 +12,41 @@ import { printError } from '../../util/error';
 import output from '../../output-manager';
 import { LinkTelemetryClient } from '../../util/telemetry/commands/link';
 import { getCommandAliases } from '..';
-import { autoInstallVercelPlugin } from '../../util/agent/auto-install-agentic';
+import getScope, { detectExplicitScope } from '../../util/get-scope';
+import pull from '../env/pull';
+import { resolveProjectCwd } from '../../util/projects/find-project-root';
 
 const COMMAND_CONFIG = {
   add: getCommandAliases(addSubcommand),
 };
+
+function warnOidcRefreshFailed(): void {
+  output.print(
+    `${chalk.yellow('!')} Linked project, but failed to refresh VERCEL_OIDC_TOKEN in .env.local. Rerun the link command to retry.\n`
+  );
+}
+
+async function refreshOidcTokenAfterLink(
+  client: Client,
+  cwd: string
+): Promise<void> {
+  const originalCwd = client.cwd;
+  try {
+    client.cwd = await resolveProjectCwd(cwd);
+    output.print('\n');
+    const exitCode = await pull(client, ['--yes'], 'vercel-cli:link', {
+      oidcTokenOnly: true,
+    });
+
+    if (exitCode !== 0) {
+      warnOidcRefreshFailed();
+    }
+  } catch (_error) {
+    warnOidcRefreshFailed();
+  } finally {
+    client.cwd = originalCwd;
+  }
+}
 
 export default async function link(client: Client) {
   let parsedArgs = null;
@@ -70,10 +100,6 @@ export default async function link(client: Client) {
       return 1;
     }
 
-    await autoInstallVercelPlugin(client, {
-      autoConfirm: yes,
-    });
-
     return 0;
   }
 
@@ -125,23 +151,9 @@ export default async function link(client: Client) {
       return 1;
     }
   } else {
-    // Prefer the validated team ID set by the global handler (--team/--scope). When it is not set
-    // (e.g. no scope passed), currentTeam may be undefined or from saved config. If the user passed
-    // --team to link but currentTeam is still unset, resolve to a team ID and set it so selectOrg
-    // has a default; never set a raw slug (always use team ID).
-    const teamFlag = parsedArgs.flags['--team'];
-    if (typeof teamFlag === 'string' && !client.config.currentTeam) {
-      try {
-        const teams = await getTeams(client);
-        const related = teams.find(
-          t => t.id === teamFlag || t.slug === teamFlag
-        );
-        if (related) {
-          client.config.currentTeam = related.id;
-        }
-      } catch {
-        // Let ensureLink/selectOrg handle missing team or API errors
-      }
+    const explicitScopeProvided = detectExplicitScope(client);
+    if (explicitScopeProvided) {
+      await getScope(client, { resolveLocalScope: true });
     }
 
     // Non-interactive when flag is passed or when agent (e.g. no TTY) so JSON is output when confirmation needed
@@ -154,17 +166,16 @@ export default async function link(client: Client) {
       projectName: parsedArgs.flags['--project'],
       successEmoji: 'success',
       nonInteractive: linkNonInteractive,
-      searchAcrossTeams: true,
+      searchAcrossTeams: !explicitScopeProvided,
+      pullEnv: false,
     });
 
     if (typeof link === 'number') {
       return link;
     }
-  }
 
-  await autoInstallVercelPlugin(client, {
-    autoConfirm: yes,
-  });
+    await refreshOidcTokenAfterLink(client, cwd);
+  }
 
   return 0;
 }

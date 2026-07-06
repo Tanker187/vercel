@@ -6,6 +6,7 @@
 
 // Non-priority commands - bundled together
 export { default as agent } from './commands/agent';
+export { default as agentRuns } from './commands/agent-runs';
 export { default as activity } from './commands/activity';
 export { default as aiGateway } from './commands/ai-gateway';
 export { default as alerts } from './commands/alerts';
@@ -57,7 +58,9 @@ export { default as target } from './commands/target';
 export { default as teams } from './commands/teams';
 export { default as tokens } from './commands/tokens';
 export { default as telemetry } from './commands/telemetry';
+export { default as traces } from './commands/traces';
 export { default as upgrade } from './commands/upgrade';
 export { default as usage } from './commands/usage';
+export { default as vcr } from './commands/vcr';
 export { default as webhooks } from './commands/webhooks';
 export { default as whoami } from './commands/whoami';

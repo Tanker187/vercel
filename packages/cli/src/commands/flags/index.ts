@@ -13,12 +13,14 @@ import create from './add';
 import openFlag from './open';
 import update from './update';
 import set from './set';
+import split from './split';
 import rollout from './rollout';
 import rm from './rm';
 import archive from './archive';
 import disable from './disable';
 import enable from './enable';
 import { sdkKeys } from './sdk-keys';
+import { segments } from './segments';
 import {
   flagsCommand,
   listSubcommand,
@@ -27,12 +29,14 @@ import {
   openSubcommand,
   updateSubcommand,
   setSubcommand,
+  splitSubcommand,
   rolloutSubcommand,
   removeSubcommand,
   archiveSubcommand,
   disableSubcommand,
   prepareSubcommand,
   enableSubcommand,
+  segmentsSubcommand,
   sdkKeysSubcommand,
   overrideSubcommand,
 } from './command';
@@ -46,11 +50,13 @@ const COMMAND_CONFIG = {
   open: getCommandAliases(openSubcommand),
   update: getCommandAliases(updateSubcommand),
   set: getCommandAliases(setSubcommand),
+  split: getCommandAliases(splitSubcommand),
   rollout: getCommandAliases(rolloutSubcommand),
   rm: getCommandAliases(removeSubcommand),
   archive: getCommandAliases(archiveSubcommand),
   disable: getCommandAliases(disableSubcommand),
   enable: getCommandAliases(enableSubcommand),
+  segments: getCommandAliases(segmentsSubcommand),
   'sdk-keys': getCommandAliases(sdkKeysSubcommand),
   prepare: getCommandAliases(prepareSubcommand),
   override: getCommandAliases(overrideSubcommand),
@@ -143,6 +149,14 @@ export default async function main(client: Client) {
       }
       telemetry.trackCliSubcommandSet(subcommandOriginal);
       return set(client, args);
+    case 'split':
+      if (needHelp) {
+        telemetry.trackCliFlagHelp('flags', subcommandOriginal);
+        printHelp(splitSubcommand);
+        return 2;
+      }
+      telemetry.trackCliSubcommandSplit(subcommandOriginal);
+      return split(client, args);
     case 'rollout':
       if (needHelp) {
         telemetry.trackCliFlagHelp('flags', subcommandOriginal);
@@ -186,6 +200,9 @@ export default async function main(client: Client) {
     case 'sdk-keys':
       telemetry.trackCliSubcommandSdkKeys(subcommandOriginal);
       return sdkKeys(client);
+    case 'segments':
+      telemetry.trackCliSubcommandSegments(subcommandOriginal);
+      return segments(client);
     case 'prepare':
       if (needHelp) {
         telemetry.trackCliFlagHelp('flags', subcommandOriginal);
